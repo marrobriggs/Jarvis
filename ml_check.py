@@ -113,7 +113,7 @@ def validate_plan(plan: dict, workdir: str, files: list) -> tuple:
 
 def _labels(y, plan: dict) -> pd.Series:
     """The outcome as Jarvis scores it: yes/no for one outcome the client cares about, else as is."""
-    y = pd.Series(y).reset_index(drop=True).astype(str)
+    y = pd.Series(y).reset_index(drop=True).astype(str).str.strip()
     pos = plan.get("positive_class")
     return y.where(y == pos, f"not {pos}") if pos else y
 

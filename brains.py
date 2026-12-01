@@ -170,14 +170,20 @@ class ClaudeBrain:
         if not self.api_key:
             raise RuntimeError("Set the ANTHROPIC_API_KEY environment variable first.")
 
-    def think(self, system_prompt: str, user_message: str, json_mode: bool = False) -> str:
+    supports_images = True   # Claude can look at chart screenshots
+
+    def think(self, system_prompt: str, user_message: str, json_mode: bool = False, images=None) -> str:
         if json_mode:
             user_message += "\n\nRespond with only valid JSON, no other text."
+        content = user_message
+        if images:   # base64 PNGs, shown to Claude before the text
+            content = [{"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": img}}
+                       for img in images] + [{"type": "text", "text": user_message}]
         payload = {
             "model": self.model,
             "max_tokens": self.max_tokens,
             "system": system_prompt,
-            "messages": [{"role": "user", "content": user_message}],
+            "messages": [{"role": "user", "content": content}],
         }
         req = urllib.request.Request(
             "https://api.anthropic.com/v1/messages",

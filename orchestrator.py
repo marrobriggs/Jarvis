@@ -8,6 +8,7 @@ Flow for each round:
 Usage:
   python orchestrator.py sample_brief.txt --data sample_sales.csv               # fake brain
   ... --ml / --no-ml    force the machine learning hidden test on or off (default: automatic)
+  ... --revise runs/<timestamp> --feedback-file feedback.txt   revise a delivered job from client feedback
   python orchestrator.py jobs/my-job/brief.txt --data jobs/my-job --brain claude
       (--data can be one file, a folder of files, or a zip, which gets unzipped)
   python orchestrator.py sample_brief.txt --data sample_sales.csv --brain ollama
@@ -25,8 +26,12 @@ from datetime import datetime
 
 import re
 
+import data_quality
 import ml_check
-from agents import plan_ml, run_analyst, run_qa, splice_findings
+import number_check
+import visuals
+from agents import (plan_ml, review_sheet_notes, run_analyst, run_client_review, run_qa,
+                    splice_findings)
 from brains import get_brain
 from data_preview import preview_many, stage_data
 from executor import (APPROVED_PACKAGES, describe_run, extract_code, install_package,
@@ -186,7 +191,116 @@ FINAL_RUN_NOTE = ("FINAL RUN ON ALL DATA: QA approved your work. Jarvis put the 
                   "this retrain, on rows the model hadn't seen, so they are still the honest estimate.")
 
 
-def final_refit(brain, brain_name, brief, data_file, work, run, review, workdir, folder, holdout):
+def enforce_numbers(review, numbers):
+    """Rules in code: a number the client will see must trace back to something real."""
+    if not numbers or not numbers.get("untraced"):
+        return review
+    shown = ", ".join(f"{u['number']} ({u['where']})" for u in numbers["untraced"][:8])
+    more = f" and {len(numbers['untraced']) - 8} more" if len(numbers["untraced"]) > 8 else ""
+    point = (f"BLOCKING (Jarvis number check): {len(numbers['untraced'])} number(s) the client will see "
+             f"don't appear in the printed output, the brief, the code or the output files: {shown}{more}. "
+             "Print each one from analysis.py with a label, or correct it.")
+    review["feedback"] = [point] + review["feedback"]
+    review["verdict"] = "REVISE"
+    review["blocking"] = review.get("blocking", 0) + 1
+    return review
+
+
+def client_view(work, run, workdir):
+    """Everything the client will see, as text, for the client-view reviewer."""
+    parts = ["WRITE-UP (the findings section of the delivery):\n" + number_check.findings_text(work).strip()]
+    slides = number_check.deck_texts(workdir)
+    if slides:
+        parts.append("SLIDE DECK TEXT:\n" + "\n".join(f"{where}: {text}" for where, text in slides)[:12000])
+    texts = [t for t in run.get("app_texts", []) if not t.lstrip().startswith("<style")]
+    if texts:
+        parts.append("REPORT APP TEXT (title, sections, KPI cards, chart titles, takeaways):\n" +
+                     "\n".join(f"- {number_check._clean_html(t).strip()}" for t in texts)[:8000])
+    outputs = os.path.join(workdir, "outputs")
+    if os.path.isdir(outputs):
+        names = sorted(f for f in os.listdir(outputs) if os.path.isfile(os.path.join(outputs, f)))
+        parts.append("FILES I'LL RECEIVE: " + ", ".join(names + (["report app (Streamlit)"]
+                     if os.path.exists(os.path.join(workdir, "app.py")) else [])))
+    lint = visuals.deck_lint(workdir)
+    if lint:
+        parts.append("DECK LAYOUT CHECK (found by Jarvis in code):\n" + "\n".join(f"- {x}" for x in lint))
+    return "\n\n".join(parts)
+
+
+_SCREENSHOT_NOTE = {"shown": False}
+
+
+def review_work(brain, brain_name, brief, client_brief, work, run, workdir, previous=None, note=""):
+    """Every check in one place: number check, technical QA, ML rules, and the client's-eye review.
+
+    Returns one merged review: APPROVE only if the technical QA AND the client view both approve.
+    """
+    report = describe_run(run)
+    numbers = None
+    if run["ok"]:
+        try:
+            numbers = number_check.audit(work, run, brief, workdir)
+            report += "\n\n" + numbers["text"]
+        except Exception as e:   # a checker bug must never stop a job
+            print(f"           (Number check skipped: {type(e).__name__}: {e})")
+    if note:
+        report = note + "\n\n" + report
+    prev_qa = (previous or {}).get("qa", previous)
+    qa = run_qa(brain, brief, work, report, previous_review=prev_qa)
+    # The mock brain's canned answers can't print new numbers on request, so its runs only report them.
+    qa = enforce_numbers(enforce_ml(qa, run), numbers if brain_name != "mock" else None)
+
+    client = None
+    if run["ok"] and brain_name != "mock":
+        images = visuals.chart_images(workdir)
+        if os.path.exists(os.path.join(workdir, "app.py")) and not images and not _SCREENSHOT_NOTE["shown"]:
+            problem = visuals.snapshot_problem(workdir)
+            print("           (Chart screenshots unavailable, so the client view reads the app as text"
+                  + (f": {problem[:120]}" if problem else "") + ". Install kaleido to enable them.)")
+            _SCREENSHOT_NOTE["shown"] = True
+        client = run_client_review(brain, client_brief, client_view(work, run, workdir), images,
+                                   previous_review=(previous or {}).get("client"))
+        if "skipped" in client:
+            print(f"           (Client view skipped: {client['skipped']})")
+            client = None
+
+    feedback = list(qa["feedback"])
+    if client:
+        for f in client["feedback"]:
+            label, _, rest = f.partition(":")
+            if label.strip().upper() in ("BLOCKING", "POLISH"):
+                feedback.append(f"{label.strip().upper()} (client view):{rest}")
+            else:
+                feedback.append(f"POLISH (client view): {f}")
+    for x in visuals.deck_lint(workdir) if run["ok"] else []:
+        point = f"POLISH (layout check): {x}"
+        if point not in feedback:
+            feedback.append(point)
+    blocking = [f for f in feedback if f.strip().upper().startswith("BLOCKING")]
+    approve = qa["verdict"] == "APPROVE" and (client is None or client["verdict"] == "APPROVE")
+    merged = {
+        "score": min(qa["score"], client["score"]) if client else qa["score"],
+        "verdict": "APPROVE" if approve and not blocking else "REVISE",
+        "feedback": feedback, "blocking": len(blocking),
+        "qa": qa, "client": client,
+        "numbers": {"checked": numbers["checked"], "untraced": len(numbers["untraced"])} if numbers else None,
+    }
+    return merged
+
+
+def show_review(review, label):
+    scores = f"QA {review['qa']['score']}/10" + (f", client view {review['client']['score']}/10"
+                                                 if review.get("client") else "")
+    print(f"           Score {review['score']}/10 -> {review['verdict']} ({review.get('blocking', 0)} blocking; {scores})")
+    if review.get("numbers") and review["numbers"]["checked"]:
+        n = review["numbers"]
+        print(f"           Number check: {n['checked'] - n['untraced']} of {n['checked']} numbers traced.")
+    for point in review["feedback"]:
+        print(f"           - {point}")
+
+
+def final_refit(brain, brain_name, brief, data_file, work, run, review, workdir, folder, holdout,
+                require_clean=False, client_brief=""):
     """ML jobs, after approval: retrain on ALL rows (hidden ones included) and score everyone.
 
     The hidden test already did its job (an honest accuracy estimate). Holding those rows back
@@ -203,7 +317,7 @@ def final_refit(brain, brain_name, brief, data_file, work, run, review, workdir,
 
     print(f"[Final] Final step: retraining on all {holdout['full_rows']} rows and scoring everything...")
     ml_check.restore_full(workdir, holdout)
-    final = run_job(work, workdir, timeout=CODE_TIMEOUT)
+    final = run_job(work, workdir, timeout=CODE_TIMEOUT, require_clean=require_clean)
     save(folder, "F_code_run.txt", describe_run(final))
     if not final["ok"]:
         return keep_approved("The final run on all rows failed.")
@@ -220,8 +334,8 @@ def final_refit(brain, brain_name, brief, data_file, work, run, review, workdir,
         new_work = splice_findings(work, findings)
         save(folder, "Fz_with_findings.md", new_work)
         print("[Final] QA manager is checking the final version...")
-        new_review = run_qa(brain, brief, new_work, FINAL_RUN_NOTE + "\n\n" + describe_run(final),
-                            previous_review=review)
+        new_review = review_work(brain, brain_name, brief, client_brief or brief, new_work, final, workdir,
+                                 previous=review, note=FINAL_RUN_NOTE)
         save(folder, "F_qa_review.json", json.dumps(new_review, indent=2))
         if new_review["verdict"] != "APPROVE":
             for point in new_review["feedback"]:
@@ -234,7 +348,8 @@ def final_refit(brain, brain_name, brief, data_file, work, run, review, workdir,
     return new_work, final, review
 
 
-def build(brain, brain_name, brief, data_file, work, workdir, folder, label, decisions, holdout=None):
+def build(brain, brain_name, brief, data_file, work, workdir, folder, label, decisions, holdout=None,
+          require_clean=False):
     """Run the analyst's code, let it fix its own errors, then write findings from real output.
 
     Returns (work, run). Used by every review round and by the polish round.
@@ -242,7 +357,7 @@ def build(brain, brain_name, brief, data_file, work, workdir, folder, label, dec
     run = None
     for attempt in range(1, MAX_FIX_TRIES + 1):
         package_note = handle_requirements(work, decisions)
-        run = run_job(work, workdir, timeout=CODE_TIMEOUT)
+        run = run_job(work, workdir, timeout=CODE_TIMEOUT, require_clean=require_clean)
         if run["ok"] and holdout:
             run = hidden_test(run, workdir, holdout)
         if package_note and not run["ok"]:
@@ -328,7 +443,7 @@ def restore_snapshot(snapshot: str, workdir: str) -> bool:
 
 
 def polish_round(brain, brain_name, brief, data_file, work, run, review, workdir, folder, decisions,
-                 holdout=None):
+                 holdout=None, require_clean=False, client_brief=""):
     """After approval, let the analyst apply QA's suggestions. Keep the result only if it's better.
 
     The approved work is snapshotted first, so a polish that breaks something or
@@ -346,12 +461,13 @@ def polish_round(brain, brain_name, brief, data_file, work, run, review, workdir
     polished = run_analyst(brain, brief, data_file, previous_work=work,
                            qa_feedback=suggestions, polish=True)
     polished, prun = build(brain, brain_name, brief, data_file, polished, workdir, folder, "P", decisions,
-                           holdout)
+                           holdout, require_clean)
     if not prun["ok"]:
         return restore("The polished code didn't run.")
 
     print("[Polish] QA manager is checking the polished version...")
-    new_review = enforce_ml(run_qa(brain, brief, polished, describe_run(prun), previous_review=review), prun)
+    new_review = review_work(brain, brain_name, brief, client_brief or brief, polished, prun, workdir,
+                             previous=review)
     save(folder, "P_qa_review.json", json.dumps(new_review, indent=2))
     print(f"           Score {new_review['score']}/10 -> {new_review['verdict']} "
           f"(was {review['score']}/10)")
@@ -407,6 +523,64 @@ def setup_hidden_test(brain, brief, profile, workdir, files, folder):
     return holdout, files
 
 
+def write_review_sheet(brain, brain_name, client_brief, brief, work, run, review, folder, workdir, status):
+    """A one-page sheet for Marro: what to double-check before this goes to the client (never sent to them)."""
+    try:
+        stdout = (run or {}).get("stdout", "")
+        lines = ["# Review sheet (for you, not the client)", "", f"**Status:** {status}."]
+        if review:
+            scores = f"QA {review['qa']['score']}/10" if review.get("qa") else f"QA {review['score']}/10"
+            if review.get("client"):
+                scores += f", client view {review['client']['score']}/10"
+            lines[-1] += f" Scores: {scores}."
+        notes = {}
+        if brain_name != "mock":
+            print("Jarvis: writing your review sheet...")
+            report = describe_run(run) if run else ""
+            notes = review_sheet_notes(brain, client_brief, work, report, (review or {}).get("feedback", []))
+        if notes.get("bottom_line"):
+            lines += ["", f"**Bottom line:** {notes['bottom_line']}"]
+
+        checks = []
+        if (review or {}).get("numbers") and review["numbers"]["checked"]:
+            n = review["numbers"]
+            checks.append(f"Number check: {n['checked'] - n['untraced']} of {n['checked']} client-facing "
+                          "numbers traced to the code's output" + (" (all of them)." if not n["untraced"] else "."))
+        cleaning = [l.strip("- ").strip() for l in stdout.splitlines() if "rows in" in l and "-> out" in l]
+        if cleaning:
+            checks += [f"Data cleaning: {c}" for c in cleaning[:3]]
+        elif "DATA QUALITY CHECK" in brief:
+            checks.append("Data quality: the data looked clean, so no cleaning step was needed.")
+        hidden = (run or {}).get("ml")
+        if hidden and hidden.get("ok"):
+            m = hidden["main_metric"]
+            checks.append(f"Model: {m} {ml_check._fmt(m, hidden['scores'][m])} on rows it never saw, "
+                          f"{'beating' if hidden['beats_baseline'] else 'NOT beating'} the simple baseline.")
+        if checks:
+            lines += ["", "## What Jarvis verified in code"] + [f"- {c}" for c in checks]
+        if notes.get("spot_checks"):
+            lines += ["", "## Spot-check these (about a minute each)"]
+            for sc in notes["spot_checks"][:3]:
+                if isinstance(sc, dict):
+                    lines.append(f"- **{sc.get('claim', '')}**: {sc.get('check', '')}")
+        for key, title in (("assumptions", "Assumptions the work made"), ("shaky", "Weaker than it looks"),
+                           ("client_questions", "Worth asking the client")):
+            items = [str(x) for x in (notes.get(key) or []) if str(x).strip()]
+            if items:
+                lines += ["", f"## {title}"] + [f"- {x}" for x in items[:5]]
+        left = [f for f in (review or {}).get("feedback", []) if not f.upper().startswith("BLOCKING")]
+        if left:
+            lines += ["", "## Reviewer suggestions not applied (optional)"] + [f"- {f}" for f in left[:6]]
+        outputs = os.path.join(workdir, "outputs")
+        if os.path.isdir(outputs):
+            names = sorted(f for f in os.listdir(outputs) if os.path.isfile(os.path.join(outputs, f)))
+            lines += ["", "## Going to the client", ", ".join(names) or "(no files)"]
+        save(folder, "REVIEW_SHEET.md", "\n".join(lines) + "\n")
+        print(f"Jarvis: review sheet for you: {os.path.join(folder, 'REVIEW_SHEET.md')}")
+    except Exception as e:   # the sheet is a convenience: never fail a finished job over it
+        print(f"Jarvis: couldn't write the review sheet ({type(e).__name__}: {e}).")
+
+
 def learn(memory, brief, work, reviews, status, rounds, brain, brain_name):
     """After a job: save what it taught to memory (never stops the job if it fails)."""
     if memory is None:
@@ -422,15 +596,33 @@ def learn(memory, brief, work, reviews, status, rounds, brain, brain_name):
 
 def run_pipeline(brief: str, brain_name: str = "mock", data_path: str = "",
                  brief_path: str = "", polish: bool = True, use_memory: bool = True,
-                 ml=None) -> dict:
+                 ml=None, revise_from: str = "", client_feedback: str = "") -> dict:
     brain = get_brain(brain_name)
     folder = os.path.join("runs", datetime.now().strftime("%Y-%m-%d_%H-%M-%S"))
     workdir = os.path.join(folder, "work")
     os.makedirs(workdir, exist_ok=True)
     save(folder, "00_brief.txt", brief)
 
+    # Revising a delivered job: start from the version the client saw, plus their feedback.
+    previous_delivery = ""
+    if revise_from:
+        for name in ("FINAL_deliverable.md", "NEEDS_YOUR_REVIEW.md"):
+            path = os.path.join(revise_from, name)
+            if os.path.exists(path):
+                with open(path, encoding="utf-8") as f:
+                    previous_delivery = f.read()
+                break
+        if not previous_delivery:
+            raise SystemExit(f"Jarvis: no delivered version found in {revise_from}")
+        feedback_note = ("\n\nCLIENT FEEDBACK ON THE DELIVERED VERSION (this revision must address every "
+                         "point; keep everything else that works):\n" + client_feedback.strip())
+        brief = brief + feedback_note
+        save(folder, "00_revision.txt", f"Revision of: {revise_from}\n\nClient feedback:\n{client_feedback}")
+        print(f"Jarvis: revising the job delivered in {revise_from}, using the client's feedback.")
+    client_brief = brief     # what the client asked for, before Jarvis adds previews and notes
+
     data_file = ""
-    holdout, ml_section = None, ""
+    holdout, ml_section, needs_cleaning = None, "", False
     if data_path:
         if not os.path.exists(data_path):
             raise SystemExit(f"Jarvis: can't find the data at {data_path}")
@@ -452,7 +644,23 @@ def run_pipeline(brief: str, brain_name: str = "mock", data_path: str = "",
         data_file = ", ".join(files)
         save(folder, "00_data_preview.txt", profile)
         brief = brief + "\n\nDATA PREVIEW (generated automatically by Jarvis):\n" + profile
+
+        # Messy data? Plain-code rules decide whether a separate cleaning step is required.
+        try:
+            quality, needs_cleaning = data_quality.assess(workdir, files)
+        except Exception as e:   # never let the check kill a job
+            quality, needs_cleaning = "", False
+            print(f"Jarvis: data quality check failed ({type(e).__name__}: {e}).")
+        if quality:
+            save(folder, "00_data_quality.txt", quality)
+            brief = brief + "\n\n" + quality
+            n_issues = quality.count("  MESSY:")
+            print(f"Jarvis: data quality check: {'MESSY, ' + str(n_issues) + ' issue(s). A cleaning step is required.' if needs_cleaning else 'data looks clean.'}")
         if ml_section:
+            if needs_cleaning:
+                ml_section += ("\n- The hidden rows are RAW rows from the original file, as messy as the rest. "
+                               "predict(df) must apply the same cleaning to each row itself (fix values, "
+                               "never drop rows) before predicting.")
             brief = brief + "\n\n" + ml_section
         print("Jarvis: data preview built and shared with the agents.")
 
@@ -482,27 +690,25 @@ def run_pipeline(brief: str, brain_name: str = "mock", data_path: str = "",
 
     print(f"Jarvis: starting job with the '{brain_name}' brain. Saving to {folder}\n")
 
-    work, review, run = "", None, None
+    work, review, run = previous_delivery, None, None
     reviews = []             # every QA review, for memory
     package_decisions = {}   # your install answers, remembered for this job
     for round_num in range(1, MAX_ROUNDS + 1):
         print(f"[Round {round_num}] Analyst is working...")
         work = run_analyst(brain, brief, data_file, previous_work=work,
-                           qa_feedback=review["feedback"] if review else None)
+                           qa_feedback=review["feedback"] if review else None,
+                           client_feedback=client_feedback if (revise_from and round_num == 1) else "")
 
         work, run = build(brain, brain_name, brief, data_file, work, workdir, folder,
-                          f"{round_num:02d}", package_decisions, holdout)
+                          f"{round_num:02d}", package_decisions, holdout, needs_cleaning)
 
-        print(f"[Round {round_num}] QA manager is reviewing the work and its output...")
-        review = enforce_ml(run_qa(brain, brief, work, describe_run(run), previous_review=review), run)
+        print(f"[Round {round_num}] QA manager and the client-view reviewer are checking the work...")
+        review = review_work(brain, brain_name, brief, client_brief, work, run, workdir, previous=review)
         reviews.append(review)
         if not run["ok"]:
             review["verdict"] = "REVISE"  # code that doesn't run never gets approved
         save(folder, f"{round_num:02d}_qa_review.json", json.dumps(review, indent=2))
-        print(f"           Score {review['score']}/10 -> {review['verdict']}"
-              f" ({review.get('blocking', 0)} blocking)")
-        for point in review["feedback"]:
-            print(f"           - {point}")
+        show_review(review, round_num)
         print()
 
         if review["verdict"] == "APPROVE":
@@ -512,13 +718,13 @@ def run_pipeline(brief: str, brain_name: str = "mock", data_path: str = "",
                 approved_review = review
                 work, run, review, polished = polish_round(
                     brain, brain_name, brief, data_file, work, run, review,
-                    workdir, folder, package_decisions, holdout)
+                    workdir, folder, package_decisions, holdout, needs_cleaning, client_brief)
                 if review is not approved_review:
                     reviews.append(review)
                 print()
             if holdout:
                 work, run, review = final_refit(brain, brain_name, brief, data_file, work, run, review,
-                                                workdir, folder, holdout)
+                                                workdir, folder, holdout, needs_cleaning, client_brief)
             save(folder, "FINAL_deliverable.md", work)
             note = " (polished)" if polished else ""
             print(f"Jarvis: approved in round {round_num}{note}. Final deliverable is in {folder}")
@@ -557,12 +763,16 @@ def run_pipeline(brief: str, brain_name: str = "mock", data_path: str = "",
                 if os.path.isdir(working) and os.listdir(working):
                     n = len(os.listdir(working))
                     print(f"  (plus {n} working file{'s' if n != 1 else ''} in outputs\\working, for your reference)")
+            write_review_sheet(brain, brain_name, client_brief, brief, work, run, review, folder, workdir,
+                               f"Approved in round {round_num}" + (" (polished)" if polished else ""))
             learn(memory, brief, work, reviews, "approved", round_num, brain, brain_name)
             return {"status": "approved", "rounds": round_num, "folder": folder}
 
     save(folder, "NEEDS_YOUR_REVIEW.md", work)
     print(f"Jarvis: not approved after {MAX_ROUNDS} rounds. Your call. "
           f"Latest draft: {os.path.join(folder, 'NEEDS_YOUR_REVIEW.md')}")
+    write_review_sheet(brain, brain_name, client_brief, brief, work, run, review, folder, workdir,
+                       f"NOT approved after {MAX_ROUNDS} rounds: needs your review before anything goes out")
     learn(memory, brief, work, reviews, "not approved", MAX_ROUNDS, brain, brain_name)
     return {"status": "needs_review", "rounds": MAX_ROUNDS, "folder": folder}
 
@@ -581,8 +791,19 @@ if __name__ == "__main__":
                         help="this job needs a model: always set up a hidden test set")
     parser.add_argument("--no-ml", dest="ml", action="store_false",
                         help="never set up a hidden test set")
+    parser.add_argument("--revise", default="",
+                        help="a delivered run folder to revise (runs/<timestamp>), with --feedback-file")
+    parser.add_argument("--feedback-file", default="",
+                        help="text file with the client's feedback on the delivered version")
     args = parser.parse_args()
 
+    feedback = ""
+    if args.revise:
+        if not args.feedback_file:
+            raise SystemExit("Jarvis: --revise needs --feedback-file with the client's feedback.")
+        with open(args.feedback_file, encoding="utf-8") as f:
+            feedback = f.read()
     with open(args.brief_file, encoding="utf-8") as f:
         run_pipeline(f.read(), args.brain, args.data, brief_path=args.brief_file,
-                     polish=not args.no_polish, use_memory=not args.no_memory, ml=args.ml)
+                     polish=not args.no_polish, use_memory=not args.no_memory, ml=args.ml,
+                     revise_from=args.revise, client_feedback=feedback)

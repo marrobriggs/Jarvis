@@ -35,7 +35,7 @@ _BLOCK = re.compile(r"```(?:python|py)([^\n]*)\n(.*?)```", re.DOTALL | re.IGNORE
 _UNCLOSED = re.compile(r"```(?:python|py)([^\n]*)\n(.*)", re.DOTALL | re.IGNORECASE)
 _FILE_TAG = re.compile(r"file\s*[:=]\s*([A-Za-z0-9_\-]+\.py)", re.IGNORECASE)
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9_\-]+\.py$")
-RESERVED_FILES = {"jarvis_theme.py", "jarvis_deck.py"}  # Jarvis's own files; the analyst can't overwrite them
+RESERVED_FILES = {"jarvis_theme.py", "jarvis_deck.py", "data_quality.py"}  # Jarvis's own files; the analyst can't overwrite them
 
 
 def extract_files(markdown: str) -> dict:
@@ -163,6 +163,15 @@ def count(kind):
 errors = []
 for e in at.exception:
     errors.append(str(getattr(e, "message", e)) + chr(10) + chr(10).join(getattr(e, "stack_trace", [])[-6:]))
+texts = grab("title") + grab("header") + grab("subheader") + grab("caption") + grab("markdown")
+texts += [f"{l}: {v}" for l, v in zip(grab("metric", "label"), grab("metric", "value"))]
+try:   # chart titles live inside each Plotly figure's JSON
+    for el in at.get("plotly_chart"):
+        layout = json.loads(el.proto.spec).get("layout", {})
+        title = layout.get("title", {})
+        texts.append(title.get("text", "") if isinstance(title, dict) else str(title))
+except Exception:
+    pass
 print(json.dumps({
     "errors": errors,
     "title": grab("title"),
@@ -170,15 +179,22 @@ print(json.dumps({
     "kpis": [f"{l}: {v}" for l, v in zip(grab("metric", "label"), grab("metric", "value"))],
     "charts": count("plotly_chart"),
     "tables": count("arrow_data_frame") or count("dataframe"),
+    "texts": [t for t in texts if t and t.strip()],
 }))
 """
+
+SNAPSHOT_DIR = "_snapshots"   # chart screenshots for the client-view reviewer (needs kaleido)
 
 
 def check_app(workdir: str, timeout: int = 180) -> dict:
     """Load app.py without opening a browser. Returns {ok, summary, error}."""
     import json
+    import shutil
+    snaps = os.path.join(workdir, SNAPSHOT_DIR)
+    shutil.rmtree(snaps, ignore_errors=True)
+    env = dict(_safe_env(), JARVIS_SNAPSHOTS=os.path.abspath(snaps))
     try:
-        result = subprocess.run([sys.executable, "-c", _APP_CHECK], cwd=workdir, env=_safe_env(),
+        result = subprocess.run([sys.executable, "-c", _APP_CHECK], cwd=workdir, env=env,
                                 capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
         return {"ok": False, "summary": "", "error": f"The report app took longer than {timeout} seconds to load."}
@@ -192,9 +208,10 @@ def check_app(workdir: str, timeout: int = 180) -> dict:
                f"Sections: {' | '.join(info['sections']) or '(none)'}\n"
                f"KPI cards: {' | '.join(info['kpis']) or '(none)'}\n"
                f"Charts: {info['charts']}   Data tables: {info['tables']}")
+    texts = info.get("texts", [])
     if info["errors"]:
-        return {"ok": False, "summary": summary, "error": _trim("\n\n".join(info["errors"]))}
-    return {"ok": True, "summary": summary, "error": ""}
+        return {"ok": False, "summary": summary, "error": _trim("\n\n".join(info["errors"])), "texts": texts}
+    return {"ok": True, "summary": summary, "error": "", "texts": texts}
 
 
 def describe_decks(workdir: str) -> str:
@@ -235,11 +252,16 @@ def describe_decks(workdir: str) -> str:
     return "\n\n".join(parts)
 
 
-def run_job(markdown: str, workdir: str, timeout: int = 600) -> dict:
-    """Run the analyst's files: analysis.py first, then check app.py loads cleanly."""
+def run_job(markdown: str, workdir: str, timeout: int = 600, require_clean: bool = False) -> dict:
+    """Run the analyst's files: clean.py (if any), then analysis.py, then check app.py loads cleanly."""
     files = extract_files(markdown)
     if not files:
         return {"ok": False, "stdout": "", "stderr": "No ```python code block was found in your answer.", "files": []}
+    if require_clean and "clean.py" not in files:
+        return {"ok": False, "stdout": "", "files": [],
+                "stderr": "CLEANING REQUIRED: the DATA QUALITY CHECK found messy data, but there's no "
+                          "'# file: clean.py' block. Write clean.py (it runs before analysis.py), save the "
+                          "cleaned tables in clean/ and the log in outputs/data_cleaning_log.csv."}
     for name, code in files.items():
         blocked = check_code(code)
         if blocked:
@@ -253,13 +275,28 @@ def run_job(markdown: str, workdir: str, timeout: int = 600) -> dict:
         with open(os.path.join(workdir, name), "w", encoding="utf-8") as f:
             f.write(code)
 
+    cleaning_text = ""
+    if "clean.py" in files:
+        cleaning = run_code(files["clean.py"], workdir, timeout=timeout, filename="clean.py")
+        if not cleaning["ok"]:
+            cleaning["stderr"] = "clean.py failed:\n" + cleaning["stderr"]
+            return cleaning
+        from data_quality import check_cleaning
+        check = check_cleaning(workdir)
+        if not check["ok"]:
+            return {"ok": False, "stdout": cleaning["stdout"], "stderr": check["error"], "files": cleaning["files"]}
+        cleaning_text = ("clean.py output:\n" + cleaning["stdout"]).strip() + "\n\n" + check["text"]
+
     if "analysis.py" in files:
         run = run_code(files["analysis.py"], workdir, timeout=timeout)
         if not run["ok"]:
             run["stderr"] = "analysis.py failed:\n" + run["stderr"]
+            run["stdout"] = (cleaning_text + "\n\n" + run["stdout"]).strip()
             return run
     else:
         run = {"ok": True, "stdout": "", "stderr": "", "files": []}
+    if cleaning_text:
+        run["stdout"] = (_trim(cleaning_text) + "\n\n" + run["stdout"]).strip()
 
     deck_summary = describe_decks(workdir)
     if deck_summary:
@@ -268,6 +305,7 @@ def run_job(markdown: str, workdir: str, timeout: int = 600) -> dict:
     if "app.py" in files:
         app = check_app(workdir)
         run["app_ok"] = app["ok"]
+        run["app_texts"] = app.get("texts", [])
         run["stdout"] = (run["stdout"] + "\n\nREPORT APP CHECK (app.py):\n" + app["summary"]).strip()
         if not app["ok"]:
             run["ok"] = False

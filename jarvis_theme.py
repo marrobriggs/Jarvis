@@ -131,7 +131,7 @@ def _register_plotly_template() -> None:
     )
     layout = go.Layout(
         font=dict(family=FONT, color=INK, size=13),
-        title=dict(font=dict(size=16, color=INK), x=0, xanchor="left", y=0.97),
+        title=dict(font=dict(size=16, color=INK), x=0, xanchor="left", y=0.97, pad=dict(l=6)),
         paper_bgcolor=SURFACE, plot_bgcolor=SURFACE,
         colorway=PALETTE,
         colorscale=dict(sequential=[[i / (len(SEQUENTIAL) - 1), c] for i, c in enumerate(SEQUENTIAL)],
@@ -141,7 +141,7 @@ def _register_plotly_template() -> None:
                     title=dict(text=""), font=dict(color=INK_2, size=12)),
         hoverlabel=dict(bgcolor="#ffffff", bordercolor=GRID, font=dict(family=FONT, color=INK, size=12)),
         hovermode="closest",
-        margin=dict(l=56, r=24, t=64, b=48),
+        margin=dict(l=64, r=32, t=80, b=76),   # room so labels never touch the frame
         bargap=0.3, bargroupgap=0.08,
     )
     template = go.layout.Template(layout=layout)
@@ -179,6 +179,10 @@ _CSS = f"""
   .jt-footer {{ color: {MUTED}; font-size: 0.8rem; }}
   [data-testid="stPlotlyChart"] {{
       border: 1px solid rgba(11,11,11,0.10); border-radius: 12px; overflow: hidden;
+      background: {SURFACE}; padding: 0 18px 0 14px; box-sizing: border-box;
+      /* side padding only: Streamlit gives the chart a fixed height, so top/bottom padding
+         would push the chart down and clip the x-axis title. Vertical room comes from the
+         chart's own margins instead, which sit inside the chart and can't be clipped. */
   }}
 </style>
 """
@@ -228,6 +232,9 @@ def _tidy_bars(fig, sort) -> None:
         horizontal = all(getattr(t, "orientation", None) == "h" for t in bars)
         if horizontal:
             fig.update_yaxes(showgrid=False)          # the category axis needs no gridlines
+            # "Item" next to a list of items says nothing; dropping it frees room on the left.
+            if all(isinstance(v, str) for t in bars for v in (t.y if t.y is not None else [])):
+                fig.update_yaxes(title_text="")
             if sort in ("desc", True):
                 fig.update_yaxes(categoryorder="total ascending")    # Plotly draws bottom-up
             elif sort == "asc":
@@ -236,6 +243,30 @@ def _tidy_bars(fig, sort) -> None:
             fig.update_xaxes(showgrid=False)
     except Exception:
         pass
+
+
+def _snapshot(fig) -> None:
+    """When Jarvis checks the app, save each chart as a PNG so a reviewer can look at it.
+
+    Only happens during Jarvis's check (JARVIS_SNAPSHOTS is set). Needs the kaleido package;
+    without it this quietly does nothing and the report works exactly the same.
+    """
+    import os
+    folder = os.environ.get("JARVIS_SNAPSHOTS")
+    if not folder:
+        return
+    try:
+        os.makedirs(folder, exist_ok=True)
+        n = len([f for f in os.listdir(folder) if f.endswith(".png")]) + 1
+        if n > 8:
+            return
+        fig.write_image(os.path.join(folder, f"chart_{n}.png"), width=900, height=500, scale=1)
+    except Exception as e:   # kaleido missing or broken: skip, never break the app
+        try:
+            with open(os.path.join(folder, "snapshot_error.txt"), "w") as f:
+                f.write(f"{type(e).__name__}: {e}")
+        except Exception:
+            pass
 
 
 def chart(fig, insight: str = "", table=None, sort="desc") -> None:
@@ -256,6 +287,7 @@ def chart(fig, insight: str = "", table=None, sort="desc") -> None:
     except Exception:
         pass
     _tidy_bars(fig, sort)
+    _snapshot(fig)
     # theme=None keeps Streamlit from repainting the chart with its own colors
     if "width" in inspect.signature(st.plotly_chart).parameters:
         st.plotly_chart(fig, theme=None, width="stretch")       # newer Streamlit

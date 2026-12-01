@@ -81,12 +81,40 @@ def interpret(text: str):
 # Telegram's Bot API, using only the standard library
 # ---------------------------------------------------------------------------
 
+NETWORK_WAITS = [2, 5, 10, 20, 40]   # seconds between retries when the connection drops
+
+
+def with_retries(action, what="Telegram request"):
+    """Run a network action, retrying when Wi-Fi blips (connection reset, timeout, DNS failure).
+
+    Telegram's own refusals (bad request, file too big) are not retried: they won't fix themselves.
+    """
+    for attempt, wait in enumerate(NETWORK_WAITS + [None], start=1):
+        try:
+            return action()
+        except urllib.error.HTTPError as e:
+            if e.code < 500 and e.code != 429:
+                raise
+            problem = f"Telegram returned {e.code}"
+        except (urllib.error.URLError, ConnectionError, TimeoutError, OSError) as e:
+            problem = f"{type(e).__name__}: {getattr(e, 'reason', e)}"
+        if wait is None:
+            raise ConnectionError(f"{what} failed after {attempt} tries ({problem})")
+        print(f"{what}: connection problem ({problem}); retrying in {wait}s...")
+        time.sleep(wait)
+
+
 class TelegramAPI:
     def __init__(self, token: str):
         self.base = f"https://api.telegram.org/bot{token}/"
         self.file_base = f"https://api.telegram.org/file/bot{token}/"
 
     def _call(self, method, params=None, timeout=70):
+        if method == "getUpdates":   # the main loop already retries this one
+            return self._call_once(method, params, timeout)
+        return with_retries(lambda: self._call_once(method, params, timeout), f"Telegram {method}")
+
+    def _call_once(self, method, params=None, timeout=70):
         data = json.dumps(params or {}).encode("utf-8")
         req = urllib.request.Request(self.base + method, data=data,
                                      headers={"Content-Type": "application/json"})
@@ -117,16 +145,24 @@ class TelegramAPI:
              f'Content-Type: application/octet-stream\r\n\r\n').encode() + content + b"\r\n",
             f"--{boundary}--\r\n".encode(),
         ]
-        req = urllib.request.Request(self.base + "sendDocument", data=b"".join(parts),
-                                     headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
-        with urllib.request.urlopen(req, timeout=300) as resp:
-            json.loads(resp.read().decode("utf-8"))
+        body = b"".join(parts)
+
+        def upload():
+            req = urllib.request.Request(self.base + "sendDocument", data=body,
+                                         headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+            with urllib.request.urlopen(req, timeout=300) as resp:
+                json.loads(resp.read().decode("utf-8"))
+        with_retries(upload, f"Sending {name}")
 
     def download(self, file_id, dest):
         info = self._call("getFile", {"file_id": file_id})
-        with urllib.request.urlopen(self.file_base + info["file_path"], timeout=300) as resp, \
-                open(dest, "wb") as f:
-            f.write(resp.read())
+
+        def fetch():
+            with urllib.request.urlopen(self.file_base + info["file_path"], timeout=300) as resp:
+                data = resp.read()          # read it all first, so a dropped download never leaves half a file
+            with open(dest, "wb") as f:
+                f.write(data)
+        with_retries(fetch, "Downloading your file")
 
 
 # ---------------------------------------------------------------------------
@@ -245,6 +281,10 @@ class JarvisBot:
             return self.api.send(chat_id, self.jobs_text())
         if command == "/resume":
             return self.resume(chat_id, text[len("/resume"):].strip())
+        if command == "/ask":
+            return self.ask(chat_id, text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else "")
+        if command == "/revise":
+            return self.revise(chat_id, text.split(None, 1)[1].strip() if len(text.split(None, 1)) > 1 else "")
 
         if stage == "running":
             if self.pending_package:
@@ -259,6 +299,11 @@ class JarvisBot:
                 return self.decide(chat_id, answer)
             if len(text) < 200:
                 return self.api.send(chat_id, "Sorry, was that a yes or a no? (Or paste a different listing.)")
+        if stage == "awaiting_feedback":
+            return self.start_revision(chat_id, text)
+        if stage == "awaiting_question":
+            self.set(stage="idle")
+            return self.answer_question(chat_id, text)
         if stage == "awaiting_data":
             if is_go(text):
                 return self.start_job(chat_id)
@@ -310,7 +355,7 @@ class JarvisBot:
             self.set(stage="idle", listing="", verdict={})
             return self.api.send(chat_id, "Passed and logged. Paste another listing anytime.")
         job = gig_grader.save_job(listing, verdict)
-        self.set(stage="awaiting_data", job=job, files=[], note="")
+        self.set(stage="awaiting_data", job=job, files=[], note="", pending_revision=[])
         self.api.send(chat_id, f"Saved as job \"{os.path.basename(job)}\".\n\nWhen the client sends their data, "
                                "send it to me here as a file (CSV, Excel or zip, up to 20 MB each). "
                                "Send as many files as needed, then say \"go\".")
@@ -340,19 +385,84 @@ class JarvisBot:
             return self.api.send(chat_id, "I don't have any data for this job yet. Send the file first.")
         self.set(stage="running", started=time.time())
         self.api.send(chat_id, f"Starting the agents on {len(data_files)} file(s). I'll keep you posted.")
-        self.job_thread = threading.Thread(target=self._run_job, args=(chat_id, job), daemon=True)
+        extra = self.state.get("pending_revision") or []
+        self.job_thread = threading.Thread(target=self._run_job, args=(chat_id, job, extra), daemon=True)
         self.job_thread.start()
 
-    def _command(self, job):
+    def _command(self, job, extra=()):
         brief = os.path.join(job, "brief.txt")
-        return [sys.executable, "-u", "orchestrator.py", brief, "--data", job, "--brain", BRAIN]
+        return [sys.executable, "-u", "orchestrator.py", brief, "--data", job, "--brain", BRAIN, *extra]
 
-    def _run_job(self, chat_id, job):
+    # -- client revisions -----------------------------------------------------
+    def revise(self, chat_id, feedback):
+        if self.state["stage"] == "running":
+            return self.api.send(chat_id, "A job is running right now. Wait for it to finish, then /revise.")
+        last = self.state.get("last_delivered") or {}
+        if not last.get("run") or not os.path.isdir(os.path.join(HERE, last["run"])):
+            return self.api.send(chat_id, "I don't have a delivered job to revise yet.")
+        if not feedback:
+            self.set(stage="awaiting_feedback")
+            return self.api.send(chat_id, f"Revising \"{os.path.basename(last['job'])}\". Paste or forward the "
+                                          "client's feedback as your next message (or /cancel).")
+        self.start_revision(chat_id, feedback)
+
+    # -- client questions -----------------------------------------------------
+    def ask(self, chat_id, question):
+        last = self.state.get("last_delivered") or {}
+        if not last.get("run") or not os.path.isdir(os.path.join(HERE, last["run"])):
+            return self.api.send(chat_id, "I don't have a delivered job to answer questions about yet.")
+        if question:
+            return self.answer_question(chat_id, question)
+        if self.state["stage"] == "running":
+            return self.api.send(chat_id, "A job is running, so send it in one message: /ask <the client's question>")
+        self.set(stage="awaiting_question")
+        self.api.send(chat_id, f"Paste the client's question about \"{os.path.basename(last['job'])}\" "
+                               "and I'll draft a reply (or /cancel).")
+
+    def answer_question(self, chat_id, question):
+        last = self.state.get("last_delivered") or {}
+        if len(question.strip()) < 3:
+            return self.api.send(chat_id, "That's a bit short. Paste the client's question, or /cancel.")
+        self.api.send(chat_id, "Drafting a reply from the job's results...")
+        try:
+            import client_qa
+            from brains import get_brain
+            result = client_qa.answer(get_brain(BRAIN), os.path.join(HERE, last["run"]), question)
+        except Exception as e:
+            return self.api.send(chat_id, f"Couldn't draft a reply ({type(e).__name__}: {e}).")
+        if "error" in result:
+            return self.api.send(chat_id, result["error"])
+        self.api.send(chat_id, "📨 Draft reply to the client (edit as you like):\n\n" + plain(result["reply"]))
+        notes = []
+        if result.get("needs_new_analysis"):
+            change = result.get("suggested_change") or "new analysis"
+            notes.append(f"⚠️ This needs new analysis: {change}. If you want it done, send /revise with that request.")
+        if result.get("unverified"):
+            notes.append("⚠️ I couldn't match these numbers to the job's results, so check them before "
+                         f"sending: {', '.join(result['unverified'])}")
+        if str(result.get("confidence", "")).lower() == "low":
+            notes.append("Heads-up: I'm not confident in this answer. Give it a careful read.")
+        if notes:
+            self.api.send(chat_id, "\n\n".join(notes))
+
+    def start_revision(self, chat_id, feedback):
+        last = self.state.get("last_delivered") or {}
+        if len(feedback.strip()) < 3:
+            return self.api.send(chat_id, "That's a bit short. Paste the client's feedback, or /cancel.")
+        path = os.path.join(HERE, last["run"], "client_feedback.txt")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(feedback.strip() + "\n")
+        extra = ["--revise", last["run"], "--feedback-file", os.path.relpath(path, HERE)]
+        self.set(stage="awaiting_data", job=last["job"], pending_revision=extra, note="")
+        self.api.send(chat_id, "Got it. Revising the delivered version with that feedback...")
+        self.start_job(chat_id)
+
+    def _run_job(self, chat_id, job, extra=()):
         env = dict(os.environ, PYTHONIOENCODING="utf-8")
         folder, lines, pending, last_sent = None, [], [], time.time()
         try:
             # stdin is a pipe so the bot can type your answer to Jarvis's questions.
-            self.job_process = subprocess.Popen(self._command(job), cwd=HERE, env=env, stdin=subprocess.PIPE,
+            self.job_process = subprocess.Popen(self._command(job, extra), cwd=HERE, env=env, stdin=subprocess.PIPE,
                                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                                 text=True, encoding="utf-8", errors="replace")
             for line in self.job_process.stdout:
@@ -397,7 +507,8 @@ class JarvisBot:
             self.job_process = None
             self.cancelled = False
             if outcome == "finished":
-                self.set(stage="idle", listing="", verdict={}, files=[])
+                self.set(stage="idle", listing="", verdict={}, files=[], pending_revision=[],
+                         last_delivered={"job": job, "run": folder} if folder else self.state.get("last_delivered"))
             else:   # keep the job and its data so "go" can try again
                 self.set(stage="awaiting_data", note="")
 
@@ -475,6 +586,18 @@ class JarvisBot:
         if not approved:
             self.api.send(chat_id, "⚠️ The job finished, but QA didn't approve it after 3 rounds, so it needs "
                                    "your review before it goes anywhere. Files below are drafts.")
+        sheet = os.path.join(run, "REVIEW_SHEET.md")
+        if os.path.exists(sheet):
+            text = read(sheet)
+            bottom = re.search(r"\*\*Bottom line:\*\*\s*(.+)", text)
+            checks = section(text, "Spot-check these (about a minute each)")
+            note = "🧐 For you only (not the client): your review sheet."
+            if bottom:
+                note += f"\n\n{bottom.group(1).strip()}"
+            if checks:
+                note += "\n\nSpot-check:\n" + plain(checks)
+            self.api.send(chat_id, note)
+            self.api.send_file(chat_id, sheet, caption="Review sheet: what was verified, assumptions, weak spots.")
         sent, too_big = [], []
         for path in files:
             if os.path.getsize(path) > MAX_UPLOAD:
@@ -498,6 +621,7 @@ class JarvisBot:
         if approved:
             self.api.send(chat_id, "📋 Message for the client (edit as you like):\n\n" +
                           client_message(writeup, sent))
+            self.api.send(chat_id, "If the client replies: /ask for a question, /revise for changes.")
 
     # -- commands -------------------------------------------------------------
     def status_text(self):
@@ -509,6 +633,10 @@ class JarvisBot:
             return f"Running job \"{os.path.basename(self.state.get('job', ''))}\" for {mins} min.{waiting}"
         if stage == "awaiting_decision":
             return f"Waiting for your yes/no on \"{self.state.get('verdict', {}).get('title', 'a listing')}\"."
+        if stage == "awaiting_question":
+            return "Waiting for the client's question about the last delivered job (paste it, or /cancel)."
+        if stage == "awaiting_feedback":
+            return "Waiting for the client's feedback to revise the last delivered job (paste it, or /cancel)."
         if stage == "awaiting_data":
             files = self.state.get("files", [])
             note = " (the last run was interrupted; say \"go\" to restart it)" if self.state.get("note") else ""
@@ -549,7 +677,7 @@ class JarvisBot:
                 return self.api.send(chat_id, ("No job matches that." if not matches else
                                                "More than one job matches; use its number from /jobs."))
             name, files = matches[0]
-        self.set(stage="awaiting_data", job=os.path.join("jobs", name), files=files, note="")
+        self.set(stage="awaiting_data", job=os.path.join("jobs", name), files=files, note="", pending_revision=[])
         have = f"It has: {', '.join(files)}. Say \"go\" to run it, or send more files." if files else \
                "It has no data yet. Send the file(s), then say \"go\"."
         self.api.send(chat_id, f"Resumed \"{name}\". {have}")
@@ -568,7 +696,7 @@ class JarvisBot:
             self.job_process.terminate()
             self.api.send(chat_id, "Stopping the running job...")
             return
-        self.set(stage="idle", listing="", verdict={}, files=[])
+        self.set(stage="idle", listing="", verdict={}, files=[], pending_revision=[])
         self.api.send(chat_id, "Cleared. Paste a listing whenever you're ready.")
 
 
@@ -581,11 +709,16 @@ HELP = """I'm Jarvis. Here's how this works:
 1. Paste a job listing and I'll grade it.
 2. Tell me yes or no (yeah, nah, yep... all fine).
 3. If yes, send me the client's data as a file (CSV, Excel or zip), then say "go".
-4. My agents do the work and I send back the files plus a message you can paste to the client.
+4. My agents do the work and I send back the files, a message for the client,
+   and a review sheet just for you (what was verified and what to spot-check).
+5. Client has a question? /ask and paste it: I draft a reply from the results.
+   Client wants changes? /revise and paste their message: I revise the same job.
 
 /status  what I'm doing
 /jobs    your recent jobs
 /resume  pick a saved job back up (e.g. /resume 1)
+/ask     draft a reply to a client's question about the last delivered job
+/revise  revise the last delivered job with the client's feedback
 /lessons what I've learned from past jobs
 /cancel  drop the current listing or stop a running job"""
 
@@ -606,7 +739,7 @@ def is_progress(line: str) -> bool:
     keys = ("Round", "Score", "approved", "Polish", "Code failed", "Code ran", "recalled", "not approved",
             "BLOCKED", "on the approved list). Installing", ": installed", "install failed",
             "retrying in", "Gave up",
-            "Hidden test", "hidden test set", "on '", "Warning:", "[Final]")   # ML jobs: Jarvis's own model test
+            "Hidden test", "hidden test set", "on '", "Warning:", "[Final]", "data quality check", "Number check", "Jarvis: revising")   # ML jobs: Jarvis's own model test
     skip = ("NOT on the approved list", "Check it first", "Allow installing", "Approved. Installing", "Declined.")
     return (any(k in line for k in keys) and not any(k in line for k in skip)
             and not line.strip().startswith("-"))
